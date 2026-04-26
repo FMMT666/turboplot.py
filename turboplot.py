@@ -2,24 +2,30 @@
 """
 TurboPlot - fseek-first CSV Plotter (PyGame)
 
-Ziele:
-- Sofortiges Bild ohne langes Initial-Indexing
-- Kein UI-Lag beim Zoom/Pan
-- Datum/Zeit auf X-Achse
-- Luecken sichtbar (Linienunterbrechung)
-- Sehr grosse CSV-Dateien (100+ MB)
+Goals:
+- Instant preview without full initial indexing
+- No UI lag during zoom/pan
+- Date/time on X axis
+- Gaps visible (line breaks)
+- Very large CSV files (100+ MB)
 
-CSV-Format: DATE; TIME; COL1; COL2; ...
-Beispiel: 2026-02-27; 00:00:02; 17672.23; 3.278; 509
+CSV format: DATE; TIME; COL1; COL2; ...
+Example: 2026-02-27; 00:00:02; 17672.23; 3.278; 509
 """
 
 import os
 import sys
 import math
 import time
+import bisect
 import threading
 import queue
 from datetime import datetime, timezone
+
+# TurboPlot renders entirely in software on pygame.Surface.
+# These defaults avoid GLX/OpenGL issues with SSH/X11 forwarding.
+os.environ.setdefault("SDL_RENDER_DRIVER", "software")
+os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
 
 import pygame
 
@@ -47,13 +53,16 @@ HEADER_H = 36
 FOOTER_H = 46
 FONT_SIZE = 13
 
-PREVIEW_POINTS_PER_PIXEL = 1
+PREVIEW_POINTS_PER_PIXEL = 2
 REFINE_POINTS_PER_PIXEL = 12
 INITIAL_Y_AUTOSCALE_SETTLE_SEC = 1.5
+# If True: always perform a final full-scan pass (stride=1) for true peak min/max hold.
+# Set to False to disable if too slow.
+EXACT_PEAK_FINAL_PASS = True
 
 
 class FastTimeParser:
-    """Schneller Parser fuer DATE+TIME mit Tages-Cache."""
+    """Fast parser for DATE+TIME with per-day cache."""
 
     def __init__(self):
         self.day_cache = {}
@@ -101,13 +110,13 @@ def fmt_dur(seconds: float) -> str:
 
 class CsvBackend:
     """
-    fseek-zentrierter CSV-Zugriff ohne Vollindex.
+    fseek-centric CSV access without full index.
 
-    Strategie:
-    - t_min/t_max schnell bestimmen (Datei-Anfang + Datei-Ende)
-    - ts<->byte linear approximieren
-    - Preview: pro Pixel fseek auf Ziel-Byte und naechste gueltige Zeile lesen
-    - Refinement: sequenzieller Scan im relevanten Bytefenster mit adaptivem stride
+    Strategy:
+    - Determine t_min/t_max quickly (file start + file end)
+    - Approximate ts<->byte mapping linearly
+    - Preview: fseek per pixel to target byte and read next valid row
+    - Refinement: sequential scan in relevant byte window with adaptive stride
     """
 
     def __init__(self, filepath: str):
@@ -120,12 +129,61 @@ class CsvBackend:
 
         self.t_min = None
         self.t_max = None
+        self._anchor_ts = []
+        self._anchor_bytes = []
 
         self.median_interval = 3.0
         self.gap_threshold = 10.0
 
         self._read_basic_metadata()
+        self._build_anchor_index()
         self._start_stats_thread()
+
+    def _read_ts_after_pos(self, f, pos: int, max_lines: int = 64):
+        pos = max(0, min(pos, self.file_size - 1))
+        f.seek(pos)
+        if pos > 0:
+            f.readline()
+        for _ in range(max_lines):
+            raw = f.readline()
+            if not raw:
+                return None
+            parsed = self._parse_line(raw)
+            if parsed is not None:
+                return parsed[0], f.tell()
+        return None
+
+    def _build_anchor_index(self):
+        """Builds a lightweight ts<->byte anchor index for more robust zoom mappings."""
+        target_anchors = 512
+        step = max(1, self.file_size // target_anchors)
+
+        ts_list = []
+        byte_list = []
+
+        with open(self.filepath, "rb") as f:
+            pos = 0
+            last_ts = None
+            while pos < self.file_size:
+                hit = self._read_ts_after_pos(f, pos)
+                if hit is not None:
+                    ts, b = hit
+                    if last_ts is None or ts >= last_ts:
+                        ts_list.append(ts)
+                        byte_list.append(b)
+                        last_ts = ts
+                pos += step
+
+            end_hit = self._read_ts_after_pos(f, max(0, self.file_size - step))
+            if end_hit is not None:
+                ts, b = end_hit
+                if not ts_list or ts > ts_list[-1] or b > byte_list[-1]:
+                    ts_list.append(ts)
+                    byte_list.append(b)
+
+        if len(ts_list) >= 2:
+            self._anchor_ts = ts_list
+            self._anchor_bytes = byte_list
 
     def _parse_line(self, raw: bytes):
         try:
@@ -141,7 +199,7 @@ class CsvBackend:
 
         if self.num_y_cols == 0:
             self.num_y_cols = len(parts) - 2
-            self.col_names = [f"Spalte {i+1}" for i in range(self.num_y_cols)]
+            self.col_names = [f"Column {i+1}" for i in range(self.num_y_cols)]
 
         vals = []
         for p in parts[2:]:
@@ -185,7 +243,7 @@ class CsvBackend:
         self.t_min = self._find_first_valid()
         self.t_max = self._find_last_valid()
         if self.t_min is None or self.t_max is None or self.t_max <= self.t_min:
-            raise RuntimeError("Keine gueltigen DATE;TIME-Zeilen gefunden")
+            raise RuntimeError("No valid DATE;TIME rows found")
 
     def _start_stats_thread(self):
         def worker():
@@ -215,6 +273,29 @@ class CsvBackend:
         threading.Thread(target=worker, daemon=True).start()
 
     def ts_to_byte(self, ts: float) -> int:
+        """Linear approximation ts->byte.
+        Stable, fast, and sufficient for preview/refinement with margin.
+        """
+        if self._anchor_ts:
+            if ts <= self._anchor_ts[0]:
+                return self._anchor_bytes[0]
+            if ts >= self._anchor_ts[-1]:
+                return self._anchor_bytes[-1]
+
+            i = bisect.bisect_left(self._anchor_ts, ts)
+            lo_i = max(0, i - 1)
+            hi_i = min(len(self._anchor_ts) - 1, i)
+            t_lo = self._anchor_ts[lo_i]
+            t_hi = self._anchor_ts[hi_i]
+            b_lo = self._anchor_bytes[lo_i]
+            b_hi = self._anchor_bytes[hi_i]
+
+            dt = t_hi - t_lo
+            if dt <= 0:
+                return b_lo
+            a = (ts - t_lo) / dt
+            return int(b_lo + a * (b_hi - b_lo))
+
         span = self.t_max - self.t_min
         if span <= 0:
             return 0
@@ -222,29 +303,8 @@ class CsvBackend:
         p = 0.0 if p < 0 else (1.0 if p > 1 else p)
         return int(p * (self.file_size - 1))
 
-    def _seek_next_valid(self, f, pos: int, col_idx: int):
-        pos = max(0, min(pos, self.file_size - 1))
-        f.seek(pos)
-        if pos > 0:
-            f.readline()
-        for _ in range(32):
-            raw = f.readline()
-            if not raw:
-                return None
-            parsed = self._parse_line(raw)
-            if parsed is None:
-                continue
-            ts, vals = parsed
-            if col_idx >= len(vals):
-                return None
-            y = vals[col_idx]
-            if math.isnan(y):
-                return None
-            return ts, y
-        return None
-
     def preview_points(self, t0: float, t1: float, width: int, col_idx: int):
-        """Sofortbild: genau ein fseek-Sample pro Pixel."""
+        """Instant preview: one fseek sample per pixel."""
         if width <= 0 or t1 <= t0:
             return []
 
@@ -258,11 +318,38 @@ class CsvBackend:
                 if p is None:
                     out.append(None)
                 else:
-                    out.append((x, p[0], p[1]))
+                    out.append({
+                        "x": x,
+                        "y_min": p[1],
+                        "y_max": p[1],
+                        "y_avg": p[1],
+                        "gap": False,
+                    })
         return out
 
+    def _seek_next_valid(self, f, pos: int, col_idx: int):
+        pos = max(0, min(pos, self.file_size - 1))
+        f.seek(pos)
+        if pos > 0:
+            f.readline()
+        for _ in range(64):
+            raw = f.readline()
+            if not raw:
+                return None
+            parsed = self._parse_line(raw)
+            if parsed is None:
+                continue
+            ts, vals = parsed
+            if col_idx >= len(vals):
+                continue
+            y = vals[col_idx]
+            if math.isnan(y):
+                continue
+            return ts, y
+        return None
+
     def refined_buckets(self, t0: float, t1: float, width: int, col_idx: int, stride: int, cancel_check=None):
-        """Refinement: sequenzielles Lesen im Zeitfenster mit adaptivem stride."""
+        """Refinement: sequential read in the time window with adaptive stride."""
         if width <= 0 or t1 <= t0:
             return []
 
@@ -272,6 +359,10 @@ class CsvBackend:
             b0, b1 = b1, b0
 
         margin = 256 * 1024
+        if stride <= 1:
+            # For the final peak-hold pass use a larger window
+            # so mapping inaccuracies don't clip peaks.
+            margin = max(margin, 2 * 1024 * 1024)
         b0 = max(0, b0 - margin)
         b1 = min(self.file_size - 1, b1 + margin)
 
@@ -344,8 +435,8 @@ class CsvBackend:
                 if processed % 256 == 0 and cancel_check is not None and cancel_check():
                     return None
 
-                # Echte Beschleunigung: zwischen zwei ausgewerteten Samples
-                # werden Zeilen ungeparst verworfen.
+                # Real speedup: rows between two evaluated samples
+                # are discarded without parsing.
                 if stride > 1:
                     for _ in range(stride - 1):
                         if f.tell() > b1:
@@ -425,7 +516,7 @@ class RenderResult:
 
 
 class RenderWorker(threading.Thread):
-    """Asynchron: sofort Preview, dann progressive Refinement-Paesse."""
+    """Async: immediate preview, then progressive refinement passes."""
 
     def __init__(self, backend: CsvBackend):
         super().__init__(daemon=True)
@@ -434,9 +525,14 @@ class RenderWorker(threading.Thread):
         self._latest = None
         self._lock = threading.Lock()
         self._active_gen = -1
+        self._busy_gen = -1
+        self._busy = False
 
     def request(self, req: RenderRequest):
-        self._active_gen = req.gen
+        with self._lock:
+            self._active_gen = req.gen
+            self._busy_gen = req.gen
+            self._busy = True
         try:
             self.req_q.get_nowait()
         except queue.Empty:
@@ -450,10 +546,23 @@ class RenderWorker(threading.Thread):
         with self._lock:
             return self._latest
 
+    def is_busy(self, gen=None):
+        with self._lock:
+            if not self._busy:
+                return False
+            if gen is None:
+                return True
+            return self._busy_gen == gen
+
     def _publish(self, result: RenderResult):
         with self._lock:
             if result.gen >= self._active_gen:
                 self._latest = result
+
+    def _finish_gen(self, gen: int):
+        with self._lock:
+            if self._busy_gen == gen:
+                self._busy = False
 
     def _build_surface(
         self,
@@ -464,6 +573,7 @@ class RenderWorker(threading.Thread):
         trim_outliers=0,
         y_fixed_lo=None,
         y_fixed_hi=None,
+        connect_lines=True,
     ):
         ys = [d["y_avg"] for d in data if isinstance(d, dict)]
         if not ys:
@@ -501,8 +611,20 @@ class RenderWorker(threading.Thread):
         color = SERIES_COLORS[col_idx % len(SERIES_COLORS)]
         lo_color = tuple(max(0, c - 65) for c in color)
 
+        def draw_marker(px: int, py: int):
+            # 3x3 cross instead of single pixel: robust against grid-line overdraw.
+            pts = ((px, py), (px - 1, py), (px + 1, py), (px, py - 1), (px, py + 1))
+            for mx, my in pts:
+                if 0 <= mx < width and 0 <= my < height:
+                    surf.set_at((mx, my), color)
+
         def to_y(v):
-            return int(height - (v - y_lo) / y_span * height)
+            if not math.isfinite(v):
+                return None
+            py = int(height - (v - y_lo) / y_span * height)
+            if py < -1000000 or py > 1000000:
+                return None
+            return py
 
         prev_x = None
         prev_y = None
@@ -510,9 +632,7 @@ class RenderWorker(threading.Thread):
 
         for d in data:
             if d is None:
-                prev_x = None
-                prev_y = None
-                blocked = True
+                # Empty bucket (no sample in this pixel) – do not break line
                 continue
             if d == "gap":
                 prev_x = None
@@ -520,21 +640,47 @@ class RenderWorker(threading.Thread):
                 blocked = True
                 continue
 
-            x = d["x"]
-            y_avg = d["y_avg"]
-            y_minp = d["y_min"]
-            y_maxp = d["y_max"]
+            x = d.get("x")
+            y_avg = d.get("y_avg")
+            y_minp = d.get("y_min")
+            y_maxp = d.get("y_max")
+
+            if x is None or y_avg is None or y_minp is None or y_maxp is None:
+                prev_x = None
+                prev_y = None
+                blocked = True
+                continue
+
+            try:
+                x = int(x)
+            except (TypeError, ValueError):
+                prev_x = None
+                prev_y = None
+                blocked = True
+                continue
+
+            if not (0 <= x < width):
+                prev_x = None
+                prev_y = None
+                blocked = True
+                continue
 
             py = to_y(y_avg)
             py_lo = to_y(y_minp)
             py_hi = to_y(y_maxp)
 
+            if py is None or py_lo is None or py_hi is None:
+                prev_x = None
+                prev_y = None
+                blocked = True
+                continue
+
             if py_lo != py_hi:
                 pygame.draw.line(surf, lo_color, (x, py_hi), (x, py_lo), 1)
             if 0 <= py < height:
-                surf.set_at((x, py), color)
+                draw_marker(x, py)
 
-            if prev_x is not None and not blocked and not d.get("gap", False):
+            if connect_lines and prev_x is not None and prev_y is not None and not blocked and not d.get("gap", False):
                 pygame.draw.line(surf, color, (prev_x, prev_y), (x, py), 1)
 
             blocked = d.get("gap", False)
@@ -543,45 +689,20 @@ class RenderWorker(threading.Thread):
 
         return surf, y_lo, y_hi, y_auto_lo, y_auto_hi
 
-    def _preview_to_bucket_data(self, points, t0, t1, width):
-        span = t1 - t0
-        out = [None] * width
-        prev_ts = None
-        prev_x = None
-        for p in points:
-            if p is None:
-                continue
-            x, ts, y = p
-            if not (0 <= x < width):
-                continue
-
-            if prev_ts is not None and (ts - prev_ts) > self.backend.gap_threshold:
-                if prev_x is not None and x - prev_x > 1:
-                    for gx in range(prev_x + 1, x):
-                        if 0 <= gx < width:
-                            out[gx] = "gap"
-
-            out[x] = {
-                "x": x,
-                "y_min": y,
-                "y_max": y,
-                "y_avg": y,
-                "gap": False,
-            }
-            prev_ts = ts
-            prev_x = x
-        return out
-
     def run(self):
         while True:
             req = self.req_q.get()
-            self._active_gen = req.gen
+            with self._lock:
+                self._active_gen = req.gen
+                self._busy_gen = req.gen
+                self._busy = True
 
             preview = self.backend.preview_points(req.t0, req.t1, req.width, req.col_idx)
             if req.gen != self._active_gen:
                 continue
 
-            pdata = self._preview_to_bucket_data(preview, req.t0, req.t1, req.width)
+            # preview already returns bucket format, no conversion needed
+            pdata = preview
             use_autoscale = req.y_fixed_lo is None or req.y_fixed_hi is None
 
             surf, y_lo, y_hi, y_auto_lo, y_auto_hi = self._build_surface(
@@ -592,6 +713,7 @@ class RenderWorker(threading.Thread):
                 trim_outliers=req.trim_outliers,
                 y_fixed_lo=req.y_fixed_lo,
                 y_fixed_hi=req.y_fixed_hi,
+                connect_lines=False,
             )
             self._publish(
                 RenderResult(
@@ -610,13 +732,21 @@ class RenderWorker(threading.Thread):
                 )
             )
 
-            # Progressive refinement; bricht sofort ab, wenn neue Anfrage kommt.
+            # Progressive refinement; aborts immediately when a new request arrives.
             span = max(1e-6, req.t1 - req.t0)
             est_points = span / max(0.001, self.backend.median_interval)
             target_points = max(2000, req.width * REFINE_POINTS_PER_PIXEL)
             base_stride = max(1, int(est_points / target_points))
 
-            passes = [max(1, base_stride * 8), max(1, base_stride * 2), base_stride]
+            # Progressive passes: fast coarse -> fine.
+            # Optionally always append final full-scan pass for peak hold.
+            passes = [
+                max(1, min(base_stride * 4, base_stride + 16)),
+                max(1, base_stride * 2),
+                max(1, base_stride),
+            ]
+            if EXACT_PEAK_FINAL_PASS:
+                passes.append(1)
             seen = set()
             uniq_passes = []
             for s in passes:
@@ -647,6 +777,7 @@ class RenderWorker(threading.Thread):
                     trim_outliers=req.trim_outliers,
                     y_fixed_lo=req.y_fixed_lo,
                     y_fixed_hi=req.y_fixed_hi,
+                    connect_lines=True,
                 )
                 q = f"refine/stride={stride}"
                 self._publish(
@@ -666,6 +797,8 @@ class RenderWorker(threading.Thread):
                     )
                 )
 
+            self._finish_gen(req.gen)
+
 
 class TurboPlotApp:
     def __init__(self, filepath: str):
@@ -676,7 +809,7 @@ class TurboPlotApp:
         w = min(1600, max(900, info.current_w - 80))
         h = min(920, max(550, info.current_h - 80))
 
-        self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE | pygame.DOUBLEBUF)
+        self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
         pygame.display.set_caption("TurboPlot - fseek realtime")
 
         self.font = pygame.font.SysFont("monospace", FONT_SIZE)
@@ -690,7 +823,7 @@ class TurboPlotApp:
         self.trim_outliers = 0
         self.markers = [None, None]
 
-        # Y-Achse bleibt fixiert, bis explizit neu autoskaliert wird.
+        # Y axis stays fixed until explicitly re-autoscaled.
         self.y_locked_lo = None
         self.y_locked_hi = None
         self._startup_autoscale_deadline = time.perf_counter() + INITIAL_Y_AUTOSCALE_SETTLE_SEC
@@ -752,26 +885,15 @@ class TurboPlotApp:
         self.worker.request(req)
 
     def _blit_projected_result(self, pr: pygame.Rect, result: RenderResult):
+        """Only show results that exactly match the current view.
+        This eliminates pan/zoom jumps and empty edge areas.
+        """
         img = result.surface
         if img.get_height() != pr.height:
             img = pygame.transform.scale(img, (img.get_width(), pr.height))
 
-        result_span = max(1e-9, result.t1 - result.t0)
-        current_span = max(1e-9, self.t1 - self.t0)
-
         if abs(result.t0 - self.t0) < 1e-9 and abs(result.t1 - self.t1) < 1e-9 and img.get_width() == pr.width:
             self.screen.blit(img, pr.topleft)
-            return
-
-        scaled_w = max(1, int(round(img.get_width() * result_span / current_span)))
-        if scaled_w != img.get_width():
-            img = pygame.transform.scale(img, (scaled_w, pr.height))
-
-        x_shift = int(round((result.t0 - self.t0) / current_span * pr.width))
-        old_clip = self.screen.get_clip()
-        self.screen.set_clip(pr)
-        self.screen.blit(img, (pr.left + x_shift, pr.top))
-        self.screen.set_clip(old_clip)
 
     def _zoom(self, factor: float, pivot_px: int):
         span = max(1e-6, self.t1 - self.t0)
@@ -789,7 +911,7 @@ class TurboPlotApp:
     def _draw_grid(self, pr: pygame.Rect, y_lo: float, y_hi: float):
         y_span = max(1e-12, y_hi - y_lo)
 
-        # Y-Gitter
+        # Y grid
         step_raw = y_span / 6
         mag = 10 ** math.floor(math.log10(abs(step_raw) + 1e-12))
         step = max(1e-12, round(step_raw / mag) * mag)
@@ -803,7 +925,7 @@ class TurboPlotApp:
                 self.screen.blit(lbl, (4, py - FONT_SIZE // 2))
             y += step
 
-        # X-Gitter
+        # X grid
         span = max(1.0, self.t1 - self.t0)
         choices = [1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 86400, 604800]
         step_t = choices[-1]
@@ -850,11 +972,22 @@ class TurboPlotApp:
         title = (
             f"{fmt_ts(self.t0)} -> {fmt_ts(self.t1)} "
             f"[{fmt_dur(self.t1 - self.t0)}]  "
-            f"Spalte {self.col_idx + 1}/{max(1, self.backend.num_y_cols)}  "
+            f"Column {self.col_idx + 1}/{max(1, self.backend.num_y_cols)}  "
             f"Render: {quality}"
         )
         lbl = self.font_b.render(title, True, LABEL_COLOR)
         self.screen.blit(lbl, (8, (HEADER_H - lbl.get_height()) // 2))
+
+        if self.worker.is_busy(self._render_gen):
+            badge_txt = self.font_b.render("LOADING", True, (255, 255, 255))
+            pad_x = 8
+            pad_y = 4
+            badge_w = badge_txt.get_width() + pad_x * 2
+            badge_h = badge_txt.get_height() + pad_y * 2
+            badge_x = w - badge_w - 8
+            badge_y = max(2, (HEADER_H - badge_h) // 2)
+            self.screen.fill((190, 32, 32), (badge_x, badge_y, badge_w, badge_h))
+            self.screen.blit(badge_txt, (badge_x + pad_x, badge_y + pad_y))
 
     def _draw_footer(self):
         w = self.screen.get_width()
@@ -863,9 +996,9 @@ class TurboPlotApp:
         self.screen.fill(FOOTER_BG_COLOR, (0, y, w, FOOTER_H))
         pygame.draw.line(self.screen, FOOTER_ACCENT_COLOR, (0, y), (w, y), 1)
 
-        tips = "Mausrad=Zoom  LMB=Pan  RMB/MMB=Marker  1-9=Spalte  y=AutoscaleY  Y=Y+10%  F/Shift+F=Ausreisser  R=Reset  Q/Esc=Exit"
+        tips = "Scroll=Zoom  LMB=Pan  RMB/MMB=Marker  1-9=Column  y=AutoscaleY  Y=Y+10%  F/Shift+F=Outliers  R=Reset  Q/Esc=Exit"
         gap = f"Gap>{self.backend.gap_threshold:.2f}s"
-        filt = f"Y-Filter Ausreisser je Seite: {self.trim_outliers}"
+        filt = f"Y outlier filter per side: {self.trim_outliers}"
         t1 = self.font.render(tips, True, FOOTER_TEXT_COLOR)
         t2 = self.font.render(gap, True, FOOTER_ACCENT_COLOR)
         t3 = self.font.render(filt, True, FOOTER_ACCENT_COLOR)
@@ -987,7 +1120,7 @@ class TurboPlotApp:
                 self._draw_grid(pr, self._result.y_lo, self._result.y_hi)
                 self._draw_markers(pr)
             else:
-                lbl = self.font_b.render("Lade sofortige Vorschau...", True, LABEL_COLOR)
+                lbl = self.font_b.render("Loading preview...", True, LABEL_COLOR)
                 self.screen.blit(lbl, (pr.centerx - lbl.get_width() // 2, pr.centery))
 
             self._draw_header()
@@ -1004,13 +1137,13 @@ def main():
     else:
         csvs = [f for f in os.listdir(".") if f.lower().endswith(".csv")]
         if not csvs:
-            print("Usage: python3 turboplot.py <datei.csv>")
+            print("Usage: python3 turboplot.py <file.csv>")
             sys.exit(1)
         path = csvs[0]
-        print(f"Keine Datei angegeben, verwende: {path}")
+        print(f"No file specified, using: {path}")
 
     if not os.path.isfile(path):
-        print(f"Datei nicht gefunden: {path}")
+        print(f"File not found: {path}")
         sys.exit(1)
 
     app = TurboPlotApp(path)
